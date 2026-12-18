@@ -45,18 +45,31 @@ export interface UseBreakpointOptions {
   breakpoints?: BreakpointMap | 'tailwind' | 'bootstrap';
   /** Framework for class suggestions / autoAdapt / autoPreset. Default: 'auto' (sniffed from className). */
   framework?: 'tailwind' | 'bootstrap' | 'auto' | null;
-  /** Auto-swap grid-cols-* / col-* classes on the watched element. Default: true. */
+  /**
+   * Opt-in: auto-swap grid-cols-* / col-* classes on the watched element.
+   * Mutates className directly outside React. Default: false.
+   */
   autoAdapt?: boolean;
-  /** Zero-config auto presets — `true` for defaults, or an array of preset keys. Default: false. */
+  /** Opt-in: zero-config auto presets — `true` for defaults, or an array of preset keys. Default: false. */
   autoPreset?: boolean | string[];
-  /** Debounce ms for resize events. Set 0 to disable. Default: 100. */
+  /** Debounce ms for resize events. Default: 100 for element mode, 0 for `watchWindow`. Set 0 to disable. */
   debounceDelay?: number;
   /** Include element height in the return value. Default: false. */
   trackHeight?: boolean;
   /** Watch window resize instead of the attached element. Default: false. */
   watchWindow?: boolean;
-  /** Console-log every breakpoint change. Default: false. */
+  /**
+   * Enable console diagnostics (collision warnings, unknown presets, and
+   * resize logs). All console output is silent unless this is true.
+   * Default: false.
+   */
+  debug?: boolean;
+  /** @deprecated Use `debug` instead. Kept as an alias for debug output. */
   logChanges?: boolean;
+  /** Breakpoint below which `isMobile` is true. Default: 'md'. */
+  mobileBreakpoint?: string;
+  /** Breakpoint at or above which `isDesktop` is true. Default: 'lg'. */
+  desktopBreakpoint?: string;
 }
 
 export interface UseBreakpointReturn {
@@ -68,8 +81,11 @@ export interface UseBreakpointReturn {
   height: number | undefined;
   /** Active breakpoint name, e.g. 'md'. */
   breakpoint: string;
+  /** `width < mobileBreakpoint` (default: below `md`). */
   isMobile: boolean;
+  /** `mobileBreakpoint ≤ width < desktopBreakpoint`. */
   isTablet: boolean;
+  /** `width ≥ desktopBreakpoint` (default: `lg` and up). */
   isDesktop: boolean;
   isLandscape: boolean;
   isPortrait: boolean;
@@ -122,6 +138,13 @@ export declare function resolveBreakpoints(
 
 /** Active breakpoint name for a width (largest min ≤ width, else the smallest). */
 export declare function getBreakpointName(width: number, breakpoints: BreakpointMap): string;
+
+/** Resolve the px threshold for a breakpoint name (active map → Tailwind defaults → fallback). */
+export declare function resolveThreshold(
+  breakpoints: BreakpointMap | null | undefined,
+  name: string,
+  fallback?: number
+): number;
 
 /** Generates { isXs, isSm, … } — true for the single range [min, nextMin) containing width. */
 export declare function buildBreakpointFlags(width: number, breakpoints: BreakpointMap): Record<string, boolean>;

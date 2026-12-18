@@ -206,13 +206,13 @@ function Sidebar({ children }) {
 
 ### Responsive tables (mobile / tablet)
 
-Tables break when `columns × min-width > available width`. Measure the **wrapper** — never attach `ref` to `<table>` itself (its width follows its content, creating a measurement feedback loop). Pass `autoAdapt: false` so the hook never rewrites layout classes on the wrapper.
+Tables break when `columns × min-width > available width`. Measure the **wrapper** — never attach `ref` to `<table>` itself (its width follows its content, creating a measurement feedback loop). Class rewriting is off by default (`autoAdapt: false`), so the hook never touches the wrapper's layout classes.
 
 ```jsx
 const ALL_COLS = ['name', 'qty', 'price', 'total', 'status']  // module scope — stable refs
 
 function Orders({ rows }) {
-  const { ref, responsive, isBelow } = useBreakpoint({ autoAdapt: false })
+  const { ref, responsive, isBelow } = useBreakpoint()
 
   // Column priority: fewer columns as the container narrows
   const cols = responsive({ xs: ['name', 'total'], sm: ['name', 'qty', 'total'], md: ALL_COLS })
@@ -308,12 +308,15 @@ function Page() {
 |---|---|---|---|
 | `breakpoints` | `object \| 'tailwind' \| 'bootstrap'` | `'tailwind'` | Breakpoint map or preset name |
 | `framework` | `'tailwind' \| 'bootstrap' \| 'auto' \| null` | `'auto'` | Framework for class `suggestions` |
-| `autoAdapt` | `boolean` | `true` | Auto-swap grid/col classes on the watched element |
-| `autoPreset` | `boolean \| string[]` | `false` | ⭐ **Zero-config auto presets** — `true` for defaults, or pass array to customize |
-| `debounceDelay` | `number` | `100` | Debounce in ms — set `0` to disable |
+| `autoAdapt` | `boolean` | `false` | **Opt-in** — auto-swap grid/col classes on the watched element (mutates `className` directly) |
+| `autoPreset` | `boolean \| string[]` | `false` | ⭐ **Opt-in zero-config auto presets** — `true` for defaults, or pass array to customize (mutates `className` directly) |
+| `debounceDelay` | `number` | `100` (element) / `0` (`watchWindow`) | Debounce in ms — set `0` to disable |
 | `trackHeight` | `boolean` | `false` | Include element height in return value |
 | `watchWindow` | `boolean` | `false` | Watch `window` size instead of an element |
-| `logChanges` | `boolean` | `false` | Console-log every breakpoint change |
+| `mobileBreakpoint` | `string` | `'md'` | Breakpoint below which `isMobile` is true |
+| `desktopBreakpoint` | `string` | `'lg'` | Breakpoint at/above which `isDesktop` is true |
+| `debug` | `boolean` | `false` | Enable console diagnostics (collision warnings, unknown presets, resize logs). All console output is silent otherwise |
+| `logChanges` | `boolean` | `false` | Deprecated alias for `debug` |
 | `onResize` | `function` | — | `({ width, height, breakpoint, suggestions }) => void` |
 
 #### `autoPreset` Details
@@ -327,7 +330,9 @@ function Page() {
 
 **Note:** `autoPreset` only works on elements (requires `ref`), not with `watchWindow: true`.
 
-> ⚠️ `'text'` and `'heading'` rewrite the same `text-*` classes — don't combine them in one `autoPreset` (the later one wins; you'll get a console warning). `'gap'` leaves `gap-x-*` / `gap-y-*` classes untouched.
+> ⚠️ `'text'` and `'heading'` rewrite the same `text-*` classes — don't combine them in one `autoPreset` (the later one wins; with `debug: true` you'll get a console warning). `'gap'` leaves `gap-x-*` / `gap-y-*` classes untouched.
+>
+> `autoPreset` and `autoAdapt` mutate `element.className` directly outside React, so they are opt-in. With `debug: true` the hook warns once when direct class rewriting starts.
 
 ### Return values
 
@@ -337,13 +342,13 @@ function Page() {
 | `width` | `number` | Element width in px — **content box** (padding & border excluded), matching what `ResizeObserver` reports |
 | `height` | `number \| undefined` | Element height (only when `trackHeight: true`) |
 | `breakpoint` | `string` | Active breakpoint name, e.g. `'md'` |
-| `isMobile` | `boolean` | `width < sm` |
-| `isTablet` | `boolean` | `sm ≤ width < lg` |
-| `isDesktop` | `boolean` | `width ≥ lg` |
+| `isMobile` | `boolean` | `width < mobileBreakpoint` (default `< md`, i.e. `< 768px` on Tailwind) |
+| `isTablet` | `boolean` | `mobileBreakpoint ≤ width < desktopBreakpoint` |
+| `isDesktop` | `boolean` | `width ≥ desktopBreakpoint` (default `lg`, i.e. `≥ 1024px` on Tailwind) |
 | `isXs` `isSm` `isMd` `isLg` `isXl` | `boolean` | Exact breakpoint match, auto-generated per your map |
-| `isAbove(bp)` | `fn` | `width >= breakpoints[bp]` |
-| `isBelow(bp)` | `fn` | `width < breakpoints[bp]` |
-| `isBetween(min, max)` | `fn` | `min ≤ width < max` |
+| `isAbove(bp)` | `fn` | `width >= resolved threshold for bp` (active map → Tailwind defaults) |
+| `isBelow(bp)` | `fn` | `width < resolved threshold for bp` (active map → Tailwind defaults) |
+| `isBetween(min, max)` | `fn` | `min ≤ width < max` using resolved thresholds |
 | `responsive(preset \| map)` | `fn` | Returns the value matching the current breakpoint |
 | `isLandscape` | `boolean` | `width > height` |
 | `isPortrait` | `boolean` | `height >= width` |
@@ -359,6 +364,7 @@ Pure helpers, exported for advanced use (and covered by the test suite):
 |---|---|
 | `resolveBreakpoints(bp)` | Normalizes `'tailwind'` / `'bootstrap'` / a map / `undefined` into a breakpoint map |
 | `getBreakpointName(width, breakpoints)` | Active breakpoint name for a width |
+| `resolveThreshold(breakpoints, name, fallback?)` | Resolve the px threshold for a breakpoint name (active map → Tailwind defaults → fallback) |
 | `buildBreakpointFlags(width, breakpoints)` | `{ isXs, isSm, … }` exact-match flags for a width |
 | `resolveResponsiveValue(map, width, breakpoints)` | Core `responsive()` resolution logic |
 | `detectFramework(element)` | Sniffs `'tailwind'` / `'bootstrap'` / `null` from a className |
@@ -390,8 +396,10 @@ import { BREAKPOINTS_TAILWIND, BREAKPOINTS_BOOTSTRAP } from '@codefish24/use-bre
 - **Element-aware, not window-aware** — measurement rides on `ResizeObserver`, so a narrow sidebar in a wide window still resolves to the mobile breakpoint. Works inside modals, split panes, and resizable containers.
 - **Content-box width** — `width` is the element's content box (padding and border excluded). A `p-6` container reports its inner width, not the full box.
 - **Ref swaps are safe** — the hook re-observes automatically if conditional rendering swaps the `ref` onto a different element.
-- **Debounced by default** — resize events settle for 100 ms before React state updates. Set `debounceDelay: 0` for instant updates.
-- **`autoPreset` / `autoAdapt` write classes outside React** — they mutate the element's `className` directly. Keep an anchor class in your JSX (e.g. `grid`) and let the preset own the responsive part (`grid-cols-*`); React re-renders won't wipe it as long as the JSX `className` string is unchanged.
+- **Debounced in element mode** — element resizes settle for 100 ms before React state updates (`debounceDelay: 0` for instant updates). `watchWindow` mode defaults to `0` so layout stays in sync with the window.
+- **First paint has real dimensions** — measurement runs in a layout effect (and `watchWindow` reads the viewport during the first render), so the initial frame uses the correct breakpoint instead of the 0-width fallback.
+- **`autoPreset` / `autoAdapt` are opt-in and write classes outside React** — they mutate the element's `className` directly. Keep an anchor class in your JSX (e.g. `grid`) and let the preset own the responsive part (`grid-cols-*`); React re-renders won't wipe it as long as the JSX `className` string is unchanged.
+- **Quiet by default** — no console output (including warnings) unless you pass `debug: true`.
 - **SSR-safe** — all browser APIs are touched inside effects. On the server you get `width: 0` and the smallest breakpoint; nothing throws.
 
 ---

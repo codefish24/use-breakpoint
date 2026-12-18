@@ -13,6 +13,7 @@ import {
   getBreakpointName,
   resolveBreakpoints,
   resolveResponsiveValue,
+  resolveThreshold,
   useBreakpoint,
 } from '../src/lib/useBreakpoint';
 
@@ -30,7 +31,9 @@ const {
   debounceDelay: 0,
   trackHeight: true,
   watchWindow: false,
-  logChanges: true,
+  debug: true,
+  mobileBreakpoint: 'md',
+  desktopBreakpoint: 'lg',
   onResize: ({ width: w, height: h, breakpoint: b, suggestions: s }) => {
     console.log(w, h, b, s[0]?.bp, s[0]?.layout, s[0]?.colClass);
   },
@@ -47,6 +50,7 @@ const bpName: string = getBreakpointName(640, BREAKPOINTS_TAILWIND);
 const flags: Record<string, boolean> = buildBreakpointFlags(700, BREAKPOINTS_TAILWIND);
 const resolved: string | undefined = resolveResponsiveValue({ xs: 'a', lg: 'b' }, 800, BREAKPOINTS_TAILWIND);
 const normalized = resolveBreakpoints('tailwind');
+const threshold: number = resolveThreshold(BREAKPOINTS_TAILWIND, 'md', 0);
 const fw: 'tailwind' | 'bootstrap' | null = detectFramework({ className: 'p-4' });
 void AUTO_PRESET_DEFAULTS;
 void BREAKPOINTS_BOOTSTRAP;
@@ -77,3 +81,4 @@ void flags;
 void resolved;
 void customValue;
 void presetValue;
+void threshold;

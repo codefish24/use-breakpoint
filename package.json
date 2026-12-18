@@ -1,6 +1,6 @@
 {
   "name": "@codefish24/use-breakpoint",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "🐟 Smart breakpoint detection for React - Auto-adapts to Tailwind, Bootstrap, and any CSS framework",
   "type": "module",
   "sideEffects": false,
@@ -24,7 +24,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:types": "npx -y -p typescript@5 tsc --noEmit --strict --jsx react-jsx --module esnext --moduleResolution bundler --target es2020 --skipLibCheck tests/typecheck.tsx",
+    "prepublishOnly": "npm test && npm run test:types"
   },
   "peerDependencies": {
     "react": ">=19",

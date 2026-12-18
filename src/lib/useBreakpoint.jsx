@@ -1,4 +1,16 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
+
+// Layout effects run before paint on the client; fall back to useEffect on the
+// server so SSR doesn't emit React's useLayoutEffect warning.
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+// Initial viewport snapshot for watchWindow mode. useSyncExternalStore lets the
+// first client render read the real viewport while SSR and hydration use the
+// 0 snapshot, avoiding hydration mismatches.
+const subscribeNoop = () => () => {};
+const getZero = () => 0;
+const getViewportWidth = () => (typeof window !== 'undefined' ? window.innerWidth : 0);
+const getViewportHeight = () => (typeof window !== 'undefined' ? window.innerHeight : 0);
 
 // ---------------------------------------------------------------------------
 // Default breakpoints — match Tailwind CSS v3 defaults
@@ -105,6 +117,16 @@ export function getBreakpointName(width, breakpoints) {
   return sorted[sorted.length - 1][0];
 }
 
+/**
+ * Resolve the pixel threshold for a breakpoint name. Checks the active map
+ * first, then the Tailwind defaults, then `fallback`. Exported for reuse/testing.
+ */
+export function resolveThreshold(breakpoints, name, fallback = Infinity) {
+  if (breakpoints && Object.prototype.hasOwnProperty.call(breakpoints, name)) return breakpoints[name];
+  if (Object.prototype.hasOwnProperty.call(BREAKPOINTS_DEFAULT, name)) return BREAKPOINTS_DEFAULT[name];
+  return fallback;
+}
+
 // Generates { isXs, isSm, isMd, isLg, isXl, is2xl, ... } for any breakpoint map
 /** Generates { isXs, isSm, isMd, isLg, isXl, is2xl, ... } for any breakpoint map. Exported for reuse/testing. */
 export function buildBreakpointFlags(width, breakpoints) {
@@ -139,19 +161,29 @@ export function resolveResponsiveValue(map, width, breakpoints) {
   return fallbackKey !== undefined ? map[fallbackKey] : undefined;
 }
 
+// Diagnostics are deduped per hook instance and only printed when the caller
+// opts into debug output (see the `debug` option).
+function warnOnce(warned, id, message, enabled) {
+  if (!enabled || warned.has(id)) return;
+  warned.add(id);
+  console.warn(message);
+}
+
 // 'text' and 'heading' share the same class pattern — applying both would
 // double-rewrite every text-* class. Warn once per pair so users notice.
-const warnedCollisions = new Set();
-function warnPatternCollisions(keys) {
+function warnPatternCollisions(keys, debug, warned) {
+  if (!debug) return;
   for (let i = 0; i < keys.length; i++) {
     for (let j = i + 1; j < keys.length; j++) {
       const a = TAILWIND_PATTERNS[keys[i]];
       const b = TAILWIND_PATTERNS[keys[j]];
       if (!a || !b || a.source !== b.source) continue;
-      const id = keys[i] + '+' + keys[j];
-      if (warnedCollisions.has(id)) continue;
-      warnedCollisions.add(id);
-      console.warn(`[use-breakpoint] autoPreset '${keys[i]}' and '${keys[j]}' target the same classes — the later one wins.`);
+      warnOnce(
+        warned,
+        'collision:' + keys[i] + '+' + keys[j],
+        `[use-breakpoint] autoPreset '${keys[i]}' and '${keys[j]}' target the same classes — the later one wins.`,
+        debug,
+      );
     }
   }
 }
@@ -193,12 +225,15 @@ const FRAMEWORK_SUGGESTIONS = { tailwind: tailwindSuggestions, bootstrap: bootst
  * @param {function}        [options.onResize]        Callback: ({ width, height, breakpoint, suggestions })
  * @param {object|string}   [options.breakpoints]     Breakpoint map, or 'tailwind' / 'bootstrap'. Default: Tailwind.
  * @param {string}          [options.framework]       'tailwind' | 'bootstrap' | 'auto' | null
- * @param {boolean}         [options.autoAdapt=true]  Auto-swap Tailwind grid-col / Bootstrap col classes
- * @param {boolean|string[]}[options.autoPreset=false] Auto-apply preset classes. true = defaults, or pass array like ['grid-cols', 'gap']
- * @param {number}          [options.debounceDelay=100] Debounce ms (set 0 to disable)
+ * @param {boolean}         [options.autoAdapt=false] Opt-in: auto-swap Tailwind grid-col / Bootstrap col classes
+ * @param {boolean|string[]}[options.autoPreset=false] Opt-in: auto-apply preset classes. true = defaults, or pass array like ['grid-cols', 'gap']
+ * @param {number}          [options.debounceDelay]   Debounce ms. Default: 100 for element mode, 0 for watchWindow (set 0 to disable)
  * @param {boolean}         [options.trackHeight=false] Include element height in return value
  * @param {boolean}         [options.watchWindow=false] Watch window resize instead of element
- * @param {boolean}         [options.logChanges=false]  Log breakpoint changes to console
+ * @param {boolean}         [options.debug=false]      Enable console diagnostics (warnings + resize logs)
+ * @param {boolean}         [options.logChanges=false] Deprecated alias for debug
+ * @param {string}          [options.mobileBreakpoint='md'] Breakpoint below which isMobile is true
+ * @param {string}          [options.desktopBreakpoint='lg'] Breakpoint at/above which isDesktop is true
  *
  * @returns {{
  *   ref: (node: Element | null) => void,
@@ -222,13 +257,23 @@ export function useBreakpoint(options = {}) {
     onResize,
     breakpoints: breakpointsProp = BREAKPOINTS_DEFAULT,
     framework = 'auto',
-    autoAdapt = true,
+    autoAdapt = false,
     autoPreset = false,
-    debounceDelay = 100,
     trackHeight = false,
     watchWindow = false,
+    debounceDelay = watchWindow ? 0 : 100,
+    debug = false,
     logChanges = false,
+    mobileBreakpoint = 'md',
+    desktopBreakpoint = 'lg',
   } = options;
+
+  // Single diagnostics switch for every console call in the hook.
+  const isDebug = Boolean(debug || logChanges);
+  // Per-instance warning dedupe so debug diagnostics stay scoped to this hook
+  // and dynamic keys don't accumulate in module-level state.
+  const warnedRef = useRef(null);
+  if (warnedRef.current === null) warnedRef.current = new Set();
 
   // Resolve autoPreset to array of preset keys. Keyed by a serialized value so
   // an inline array literal (new identity every render) doesn't tear down and
@@ -236,10 +281,10 @@ export function useBreakpoint(options = {}) {
   const autoPresetKey = Array.isArray(autoPreset) ? autoPreset.join('|') : String(autoPreset);
   const presetKeys = useMemo(() => {
     const keys = autoPreset === true ? AUTO_PRESET_DEFAULTS : Array.isArray(autoPreset) ? autoPreset : [];
-    warnPatternCollisions(keys);
+    warnPatternCollisions(keys, isDebug, warnedRef.current);
     return keys;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoPresetKey]);
+  }, [autoPresetKey, isDebug]);
 
   // Same trick for custom breakpoint maps passed inline.
   const breakpointsKey = typeof breakpointsProp === 'string' ? breakpointsProp : JSON.stringify(breakpointsProp);
@@ -249,19 +294,46 @@ export function useBreakpoint(options = {}) {
 
   // Store onResize in a ref so it never needs to be a useCallback dependency.
   // This prevents the ResizeObserver from reconnecting when an inline callback is passed.
+  // Sync in a layout effect (declared before the measurement effect below) so
+  // layout-effect-triggered processResize calls see the current callback.
   const onResizeRef = useRef(onResize);
-  useEffect(() => { onResizeRef.current = onResize; });
+  useIsomorphicLayoutEffect(() => { onResizeRef.current = onResize; });
 
   // Hold the observed node in state (not a bare ref) so the observer effect
   // re-runs when the ref attaches to a different element, e.g. when
-  // conditional rendering swaps the node.
-  const [element, setElement] = useState(null);
+  // conditional rendering swaps the node. elementRef is updated synchronously
+  // by the callback ref so the layout effect can ignore the stale state value
+  // during a commit that swaps the ref and changes another dependency.
+  const elementRef = useRef(null);
+  const [element, setElementState] = useState(null);
+  const setElement = useCallback((node) => {
+    elementRef.current = node;
+    setElementState(node);
+  }, []);
   const timeoutRef = useRef(null);
   // Dedup guards — see processResize
   const lastElementRef = useRef(null);
   const lastSigRef = useRef('');
-  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
-  const [breakpoint, setBreakpoint] = useState(getBreakpointName(0, breakpoints));
+  // useSyncExternalStore uses the server (0) snapshot during SSR and hydration,
+  // then switches to the live viewport on the client without a hydration mismatch.
+  const initialWidth = useSyncExternalStore(
+    subscribeNoop,
+    watchWindow ? getViewportWidth : getZero,
+    getZero,
+  );
+  const initialHeight = useSyncExternalStore(
+    subscribeNoop,
+    watchWindow ? getViewportHeight : getZero,
+    getZero,
+  );
+  const [dimensions, setDimensions] = useState(() => {
+    // watchWindow can measure synchronously during the first client render; the
+    // element path starts at 0 and is measured in a layout effect before paint.
+    if (watchWindow) {
+      return { width: initialWidth, height: initialHeight };
+    }
+    return { width: 0, height: 0 };
+  });
   const [suggestions, setSuggestions] = useState([]);
 
   // Helper: get responsive value for a preset at current width
@@ -279,16 +351,15 @@ export function useBreakpoint(options = {}) {
     // Serialize breakpoints into the signature too — switching breakpoint maps
     // (e.g. 'tailwind' ↔ 'bootstrap') at an unchanged width must still re-resolve.
     const bpSig = Object.entries(breakpoints).map(([name, min]) => `${name}${min}`).join(',');
-    const sig = `${width}|${height}|${bpSig}|${presetKeys.join(',')}|${framework}|${autoAdapt}|${logChanges}`;
+    const sig = `${width}|${height}|${bpSig}|${presetKeys.join(',')}|${framework}|${autoAdapt}|${isDebug}`;
     if (element === lastElementRef.current && sig === lastSigRef.current) return;
     lastElementRef.current = element;
     lastSigRef.current = sig;
 
     const newBreakpoint = getBreakpointName(width, breakpoints);
     setDimensions({ width, height });
-    setBreakpoint(newBreakpoint);
 
-    if (logChanges) {
+    if (isDebug) {
       console.log(`[use-breakpoint] ${newBreakpoint} — ${Math.round(width)}×${Math.round(height)}`);
     }
 
@@ -298,10 +369,20 @@ export function useBreakpoint(options = {}) {
     const newSuggestions = adaptor ? adaptor(width) : [];
 
     // Auto-apply framework classes directly on the element (autoAdapt + autoPreset).
-    // This runs outside React's render cycle — React never learns about these
-    // classes, so JSX className strings must keep the anchor class present
-    // (e.g. a grid-cols-* class) for the regexes to swap rather than append.
-    if (element && (fw === 'tailwind' || fw === 'bootstrap' || presetKeys.length > 0)) {
+    // Both are opt-in; this runs outside React's render cycle — React never
+    // learns about these classes, so JSX className strings must keep the anchor
+    // class present (e.g. a grid-cols-* class) for the regexes to swap rather
+    // than append.
+    const willMutate = element && (
+      (autoAdapt && (fw === 'tailwind' || fw === 'bootstrap')) || presetKeys.length > 0
+    );
+    if (willMutate) {
+      warnOnce(
+        warnedRef.current,
+        'dom-mutation',
+        '[use-breakpoint] autoAdapt/autoPreset rewrite element.className directly, outside React. Keep a stable anchor class in JSX and avoid passing a dynamic className.',
+        isDebug,
+      );
       let cls = element.className;
       const patterns = fw === 'bootstrap' ? BOOTSTRAP_PATTERNS : TAILWIND_PATTERNS;
 
@@ -338,9 +419,11 @@ export function useBreakpoint(options = {}) {
 
     setSuggestions(newSuggestions);
     if (onResizeRef.current) onResizeRef.current({ width, height, breakpoint: newBreakpoint, suggestions: newSuggestions });
-  }, [breakpoints, framework, autoAdapt, presetKeys, getResponsiveValue, logChanges]);
+  }, [breakpoints, framework, autoAdapt, presetKeys, getResponsiveValue, isDebug]);
 
-  useEffect(() => {
+  // Run measurement before the browser paints so the first frame already has
+  // the real width/breakpoint instead of the initial 0-width fallback.
+  useIsomorphicLayoutEffect(() => {
     if (typeof window === 'undefined') return;
 
     if (watchWindow) {
@@ -362,10 +445,17 @@ export function useBreakpoint(options = {}) {
       };
     }
 
-    if (!element) return;
+    // Skip the stale element state from a render whose ref has already swapped;
+    // the ref's setState re-render will re-run this effect with the new node.
+    if (!element || elementRef.current !== element) return;
 
     if (!window.ResizeObserver) {
-      console.warn('[use-breakpoint] ResizeObserver is not supported in this browser.');
+      warnOnce(
+        warnedRef.current,
+        'no-resize-observer',
+        '[use-breakpoint] ResizeObserver is not supported in this browser.',
+        isDebug,
+      );
       return;
     }
 
@@ -406,6 +496,9 @@ export function useBreakpoint(options = {}) {
   }, [watchWindow, debounceDelay, processResize, element]);
 
   const { width, height } = dimensions;
+  // Derived rather than stored so breakpoint can never disagree with width
+  // (e.g. on the very first render, or when the breakpoint map changes).
+  const breakpoint = getBreakpointName(width, breakpoints);
   const bpFlags = buildBreakpointFlags(width, breakpoints);
 
   // Stable responsive function — memoized to prevent unnecessary re-renders
@@ -414,11 +507,41 @@ export function useBreakpoint(options = {}) {
       ? RESPONSIVE_PRESETS[mapOrPreset]
       : mapOrPreset;
     if (!map) {
-      console.warn(`[use-breakpoint] Unknown preset "${mapOrPreset}". Available: ${Object.keys(RESPONSIVE_PRESETS).join(', ')}`);
+      warnOnce(
+        warnedRef.current,
+        'unknown-preset:' + String(mapOrPreset),
+        `[use-breakpoint] Unknown preset "${mapOrPreset}". Available: ${Object.keys(RESPONSIVE_PRESETS).join(', ')}`,
+        isDebug,
+      );
       return undefined;
     }
     return resolveResponsiveValue(map, width, breakpoints);
-  }, [breakpoints, width]);
+  }, [breakpoints, width, isDebug]);
+
+  // Semantic aliases use configurable breakpoint names (defaults: mobile < md,
+  // desktop ≥ lg — Tailwind's common split; pass mobileBreakpoint/desktopBreakpoint
+  // to match your design system).
+  const isKnownBreakpoint = (name) =>
+    Object.prototype.hasOwnProperty.call(breakpoints, name) ||
+    Object.prototype.hasOwnProperty.call(BREAKPOINTS_DEFAULT, name);
+  const desktopMin = resolveThreshold(breakpoints, desktopBreakpoint, Infinity);
+  const mobileMin = resolveThreshold(breakpoints, mobileBreakpoint, desktopMin);
+  if (!isKnownBreakpoint(mobileBreakpoint)) {
+    warnOnce(
+      warnedRef.current,
+      'unknown-mobile-breakpoint:' + mobileBreakpoint,
+      `[use-breakpoint] mobileBreakpoint "${mobileBreakpoint}" is not defined in the active breakpoint map or Tailwind defaults — falling back to the desktop threshold.`,
+      isDebug,
+    );
+  }
+  if (!isKnownBreakpoint(desktopBreakpoint)) {
+    warnOnce(
+      warnedRef.current,
+      'unknown-desktop-breakpoint:' + desktopBreakpoint,
+      `[use-breakpoint] desktopBreakpoint "${desktopBreakpoint}" is not defined in the active breakpoint map or Tailwind defaults — isDesktop will always be false.`,
+      isDebug,
+    );
+  }
 
   return {
     ref: setElement,
@@ -430,9 +553,9 @@ export function useBreakpoint(options = {}) {
     ...bpFlags,
 
     // Common semantic aliases
-    isMobile:  width > 0 && width <  (breakpoints.sm  ?? 640),
-    isTablet:  width >= (breakpoints.sm  ?? 640) && width < (breakpoints.lg ?? 1024),
-    isDesktop: width >= (breakpoints.lg  ?? 1024),
+    isMobile:  width > 0 && width < mobileMin,
+    isTablet:  width > 0 && width >= mobileMin && width < desktopMin,
+    isDesktop: width > 0 && width >= desktopMin,
 
     // Orientation (useful with trackHeight or watchWindow)
     isLandscape: width > 0 && width > height,
@@ -440,12 +563,13 @@ export function useBreakpoint(options = {}) {
 
     // Range helpers
     /** True when width ≥ the given breakpoint (e.g. isAbove('md')) */
-    isAbove:   (bp) => width >= (breakpoints[bp] ?? 0),
+    isAbove:   (bp) => width >= resolveThreshold(breakpoints, bp, 0),
     /** True when width < the given breakpoint (e.g. isBelow('lg')) */
-    isBelow:   (bp) => width <  (breakpoints[bp] ?? Infinity),
+    isBelow:   (bp) => width <  resolveThreshold(breakpoints, bp, Infinity),
     /** True when bpMin ≤ width < bpMax (e.g. isBetween('sm', 'xl')) */
     isBetween: (bpMin, bpMax) =>
-      width >= (breakpoints[bpMin] ?? 0) && width < (breakpoints[bpMax] ?? Infinity),
+      width >= resolveThreshold(breakpoints, bpMin, 0) &&
+      width <  resolveThreshold(breakpoints, bpMax, Infinity),
 
     /**
      * Pick a value from a breakpoint map — no ternary chains needed.

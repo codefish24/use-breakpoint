@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, hydrateRoot } from 'react-dom/client';
+import { renderToString } from 'react-dom/server';
+import * as api from '../src/lib/useBreakpoint.jsx';
 import {
   AUTO_PRESET_DEFAULTS,
   BREAKPOINTS_BOOTSTRAP,
@@ -12,6 +15,7 @@ import {
   getBreakpointName,
   resolveBreakpoints,
   resolveResponsiveValue,
+  resolveThreshold,
   useBreakpoint,
 } from '../src/lib/useBreakpoint.jsx';
 
@@ -72,6 +76,16 @@ describe('buildBreakpointFlags', () => {
     const flags = buildBreakpointFlags(150, { mobile: 0, 'ultra-wide': 100 });
     expect(flags.isMobile).toBe(false);
     expect(flags.isUltrawide).toBe(true);
+  });
+});
+
+describe('resolveThreshold', () => {
+  it('reads from the active map first, then Tailwind defaults, then fallback', () => {
+    expect(resolveThreshold(BREAKPOINTS_BOOTSTRAP, 'md')).toBe(768);
+    expect(resolveThreshold(BREAKPOINTS_BOOTSTRAP, 'lg')).toBe(992);
+    expect(resolveThreshold({ compact: 0, wide: 900 }, 'md')).toBe(768);
+    expect(resolveThreshold(undefined, 'md')).toBe(768);
+    expect(resolveThreshold({}, 'unknown', 42)).toBe(42);
   });
 });
 
@@ -191,9 +205,29 @@ function AutoGridProbe() {
   return <div ref={bp.ref} data-grid className="grid grid-cols-3" />;
 }
 
-function WindowProbe() {
-  const bp = useBreakpoint({ watchWindow: true, debounceDelay: 0 });
+function WindowProbe({ onRender } = {}) {
+  const bp = useBreakpoint({ watchWindow: true });
+  onRender?.(bp);
   return <div data-bp>{bp.breakpoint}</div>;
+}
+
+function SemanticProbe({ options = {} }) {
+  const bp = useBreakpoint({ autoAdapt: false, ...options });
+  return (
+    <div
+      ref={bp.ref}
+      data-semantic
+      data-mobile={String(bp.isMobile)}
+      data-tablet={String(bp.isTablet)}
+      data-desktop={String(bp.isDesktop)}
+      data-width={String(bp.width)}
+    />
+  );
+}
+
+function AutoAdaptProbe({ autoAdapt }) {
+  const bp = useBreakpoint({ autoAdapt });
+  return <div ref={bp.ref} data-adapt className="grid grid-cols-3" />;
 }
 
 describe('useBreakpoint hook (jsdom)', () => {
@@ -279,12 +313,15 @@ describe('useBreakpoint hook (jsdom)', () => {
     expect(el.className).toContain('grid'); // anchor class untouched
   });
 
-  it('watchWindow tracks window.innerWidth', async () => {
+  it('watchWindow tracks window.innerWidth with no debounce by default', async () => {
     window.innerWidth = 1000;
+    const renderedWidths = [];
     await act(async () => {
       root = createRoot(container);
-      root.render(<WindowProbe />);
+      root.render(<WindowProbe onRender={(bp) => renderedWidths.push(bp.width)} />);
     });
+    // First render already has the real viewport width (no 0-width flash).
+    expect(renderedWidths[0]).toBe(1000);
     expect(container.querySelector('[data-bp]').textContent).toBe('md');
 
     await act(async () => {
@@ -294,14 +331,233 @@ describe('useBreakpoint hook (jsdom)', () => {
     expect(container.querySelector('[data-bp]').textContent).toBe('xl');
   });
 
-  it('warns when autoPreset combines text and heading', async () => {
+  it('resolves semantic flags from breakpoint names (default mobile < md, desktop >= lg)', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    const read = () => {
+      const el = container.querySelector('[data-semantic]');
+      return { mobile: el.dataset.mobile, tablet: el.dataset.tablet, desktop: el.dataset.desktop };
+    };
+
+    stubMeasurement(700, 400);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<SemanticProbe />);
+    });
+    expect(read()).toEqual({ mobile: 'true', tablet: 'false', desktop: 'false' });
+
+    stubMeasurement(800, 400);
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<SemanticProbe />); });
+    expect(read()).toEqual({ mobile: 'false', tablet: 'true', desktop: 'false' });
+
+    stubMeasurement(1100, 400);
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<SemanticProbe />); });
+    expect(read()).toEqual({ mobile: 'false', tablet: 'false', desktop: 'true' });
+  });
+
+  it('accepts custom mobileBreakpoint / desktopBreakpoint thresholds', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(700, 400);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<SemanticProbe options={{ mobileBreakpoint: 'sm', desktopBreakpoint: 'xl' }} />);
+    });
+    expect(container.querySelector('[data-semantic]').dataset.mobile).toBe('false');
+    expect(container.querySelector('[data-semantic]').dataset.tablet).toBe('true');
+    expect(container.querySelector('[data-semantic]').dataset.desktop).toBe('false');
+  });
+
+  it('does not mutate the element className unless autoAdapt is opted in', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(500, 400);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<AutoAdaptProbe />);
+    });
+    // 500px Tailwind suggests grid-cols-1, but autoAdapt defaults to false.
+    expect(container.querySelector('[data-adapt]').className).toBe('grid grid-cols-3');
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(<AutoAdaptProbe autoAdapt />); });
+    expect(container.querySelector('[data-adapt]').className).toBe('grid grid-cols-1');
+  });
+
+  it('stays silent without debug and warns when autoPreset combines text and heading with debug', async () => {
     window.ResizeObserver = MockResizeObserver;
     stubMeasurement(500, 400);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
     await act(async () => {
       root = createRoot(container);
       root.render(<Probe breakpoints="tailwind" options={{ autoPreset: ['text', 'heading'] }} />);
     });
+    expect(warn).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<Probe breakpoints="tailwind" options={{ autoPreset: ['text', 'heading'], debug: true }} />);
+    });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("'text' and 'heading'"));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('[use-breakpoint]'));
+  });
+
+  it('only warns about an unknown responsive preset when debug is enabled', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(500, 400);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    function UnknownPresetProbe({ options }) {
+      const bp = useBreakpoint({ autoAdapt: false, ...options });
+      bp.responsive('definitely-not-a-preset');
+      return <div ref={bp.ref} />;
+    }
+
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<UnknownPresetProbe options={{}} />);
+    });
+    expect(warn).not.toHaveBeenCalled();
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<UnknownPresetProbe options={{ debug: true }} />);
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Unknown preset'));
+    expect(log).toHaveBeenCalled();
+  });
+
+  it('keeps the .d.ts declarations in sync with runtime exports', () => {
+    const dts = readFileSync(`${process.cwd()}/src/lib/useBreakpoint.d.ts`, 'utf8');
+    const declared = new Set(
+      [...dts.matchAll(/export declare (?:function|const) (\w+)/g)].map((m) => m[1]),
+    );
+    const runtime = new Set(Object.keys(api).filter((key) => key !== 'default'));
+    expect(runtime).toEqual(declared);
+  });
+
+  it('calls onResize with the latest callback when options change in the same render', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(500, 400);
+    const calls = [];
+    function CallbackProbe({ framework, onResize }) {
+      const bp = useBreakpoint({ framework, onResize });
+      return <div ref={bp.ref} />;
+    }
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<CallbackProbe framework="tailwind" onResize={() => calls.push('first')} />);
+    });
+    calls.length = 0;
+    await act(async () => {
+      root.render(<CallbackProbe framework="bootstrap" onResize={() => calls.push('second')} />);
+    });
+    expect(calls).toEqual(['second']);
+  });
+
+  it('processes the new element once when the ref swaps alongside an option change', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      const width = this.dataset.step === '1' ? 900 : 500;
+      return { width, height: 400, top: 0, left: 0, right: width, bottom: 400, x: 0, y: 0, toJSON() {} };
+    });
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+      paddingLeft: '0px', paddingRight: '0px', paddingTop: '0px', paddingBottom: '0px',
+      borderLeftWidth: '0px', borderRightWidth: '0px', borderTopWidth: '0px', borderBottomWidth: '0px',
+    });
+    const calls = [];
+    function SwapProbe({ step, framework }) {
+      const bp = useBreakpoint({ framework, onResize: (info) => calls.push(info.width) });
+      return <div key={step} ref={bp.ref} data-step={step} />;
+    }
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<SwapProbe step={0} framework="tailwind" />);
+    });
+    calls.length = 0;
+    await act(async () => {
+      root.render(<SwapProbe step={1} framework="bootstrap" />);
+    });
+    expect(calls).toEqual([900]);
+  });
+
+  it('keeps semantic flags false at zero width and warns on unknown breakpoint names', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(0, 0);
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<SemanticProbe options={{ mobileBreakpoint: 'xs' }} />);
+    });
+    let el = container.querySelector('[data-semantic]');
+    expect(el.dataset.mobile).toBe('false');
+    expect(el.dataset.tablet).toBe('false');
+    expect(el.dataset.desktop).toBe('false');
+
+    await act(async () => { root.unmount(); });
+    stubMeasurement(700, 400);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<SemanticProbe options={{ mobileBreakpoint: 'unknown', debug: true }} />);
+    });
+    el = container.querySelector('[data-semantic]');
+    expect(el.dataset.mobile).toBe('true');
+    expect(el.dataset.tablet).toBe('false');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('mobileBreakpoint'));
+  });
+
+  it('uses resolved thresholds in range helpers for custom breakpoint maps', async () => {
+    window.ResizeObserver = MockResizeObserver;
+    stubMeasurement(500, 400);
+    function RangeProbe() {
+      const bp = useBreakpoint({ breakpoints: { compact: 0, wide: 900 } });
+      return (
+        <div
+          ref={bp.ref}
+          data-above-md={String(bp.isAbove('md'))}
+          data-below-md={String(bp.isBelow('md'))}
+        />
+      );
+    }
+    await act(async () => {
+      root = createRoot(container);
+      root.render(<RangeProbe />);
+    });
+    const el = container.querySelector('[data-above-md]');
+    expect(el.dataset.aboveMd).toBe('false');
+    expect(el.dataset.belowMd).toBe('true');
+  });
+
+  it('uses the 0 server snapshot during hydration for watchWindow and then updates', async () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    window.innerWidth = 1000;
+    window.innerHeight = 500;
+    function HydrationProbe() {
+      const bp = useBreakpoint({ watchWindow: true });
+      return <div data-hydrate>{`${bp.width}|${bp.breakpoint}`}</div>;
+    }
+    const html = renderToString(<HydrationProbe />);
+    expect(html).toContain('0|xs');
+    container.innerHTML = html;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await act(async () => {
+      root = hydrateRoot(container, <HydrationProbe />);
+    });
+    const text = container.textContent;
+    const errors = error.mock.calls;
+    window.innerWidth = prevWidth;
+    window.innerHeight = prevHeight;
+    expect(errors).toEqual([]);
+    expect(text).toBe('1000|md');
   });
 });
